@@ -20,40 +20,44 @@ public class TaskConfig
 public class PackageData
 {
     public List<TaskConfig> tasks;
-    public int trialsPerTask;
-    public int tasksPerPart;
+    public int trialsPerTask; //V: total trials per task, played half in one part and half in a later part
     public float gridStepSize;
 }
 
-//V: one entry per completed task
+//V: one block = one task played for half of its trials within one part
+//V: firstTrial is 0-based like the logged trial column: 0 = trials 1-2, 2 = trials 3-4
 [System.Serializable]
-public class PlayedTask
+public class PlayedBlock
 {
     public string configName;
     public int part;
+    public int firstTrial;
 }
 
 [System.Serializable]
 public class PlayedHistory
 {
-    public List<PlayedTask> played = new List<PlayedTask>();
+    public List<PlayedBlock> played = new List<PlayedBlock>();
 }
 
 [DefaultExecutionOrder(-10)] //V: ensures the Awake() in this script runs before any other Awake()
 
-//V: online version of the fMRI randomisation: every part draws its tasks at random from the tasks this participant
-//V: hasn't played yet (in any part). The played list lives in memory (survives scene changes) and is mirrored to
-//V: browser storage (PlayerPrefs -> IndexedDB on WebGL), keyed by participant, so a page reload doesn't replay tasks.
+//V: online 2x2 split: every task is played in 2 different parts, trials 1-2 in one part and trials 3-4 in a later one.
+//V: Each block is drawn at random from what's allowed at that moment (see NextBlock). The played list lives in memory
+//V: (survives scene changes) and is mirrored to browser storage (PlayerPrefs -> IndexedDB on WebGL), keyed by
+//V: participant, so a page reload carries on where it left off.
 public class TaskPackageManager : MonoBehaviour
 {
     public static TaskPackageManager Instance { get; private set; } //V: { get; private set; } ensures anyone can read BUT only code in taskPackagemanager class can write
     public PackageData Data { get; private set; }
     public int CurrentPart { get; private set; }
 
+    public int TrialsPerBlock => Data.trialsPerTask / 2;
+    public int BlocksPerPart => Data.tasks.Count * 2 / 3; //V: each task is played in 2 of the 3 parts (9 tasks -> 6 blocks per part)
+
     private PlayedHistory _history = new PlayedHistory();
     private string _historyKey = null; //V: PlayerPrefs key the history is saved under; null until the participant is known
-    private const string _keyPrefix = "ABCD_played_";
-    private const int _defaultTasksPerPart = 3;
+    private const string _keyPrefix = "ABCD_2x2_"; //V: different from the 4x1 version's key so an old save in the same browser can't interfere
 
     void Awake()
     {
@@ -72,7 +76,7 @@ public class TaskPackageManager : MonoBehaviour
 
     void LoadTasks()
     {
-        string resourcePath = "Tasks/fMRI_tasks_new"; 
+        string resourcePath = "Tasks/fMRI_tasks_new";
         TextAsset taskFile = Resources.Load<TextAsset>(resourcePath);
 
         if (taskFile == null)
@@ -82,12 +86,7 @@ public class TaskPackageManager : MonoBehaviour
         }
 
         Data = JsonUtility.FromJson<PackageData>(taskFile.text);
-        if (Data.tasksPerPart <= 0)
-        {
-            Debug.LogWarning($"[PackageManager] tasksPerPart missing from JSON, using {_defaultTasksPerPart}");
-            Data.tasksPerPart = _defaultTasksPerPart;
-        }
-        Debug.Log($"[PackageManager] Loaded {Data.tasks.Count} tasks, {Data.tasksPerPart} per part");
+        Debug.Log($"[PackageManager] Loaded {Data.tasks.Count} tasks, {BlocksPerPart} blocks per part, {TrialsPerBlock} trials per block");
     }
 
     //V: called by rewardManager when a Part scene loads; also (re)loads the saved history once the participant is known
@@ -96,9 +95,7 @@ public class TaskPackageManager : MonoBehaviour
         CurrentPart = part;
         DataLogger.Instance?.SetPart(part);
         LoadHistoryForParticipant();
-
-        Debug.Log($"[PackageManager] Part {part}, {TasksLeftInPart(part)} task(s) to play, already played: " +
-                  string.Join(", ", _history.played.Select(p => $"{p.configName} (pt{p.part})")));
+        Debug.Log($"[PackageManager] Part {part}, {_history.played.Count(p => p.part == part)}/{BlocksPerPart} blocks already played");
     }
 
     //V: the key uses the full info string from Pavlovia (participant|study|session) so a re-run of the same
@@ -111,7 +108,7 @@ public class TaskPackageManager : MonoBehaviour
         string info = DataLogger.Instance != null ? DataLogger.Instance.ParticipantInfo : null;
         if (string.IsNullOrEmpty(info))
         {
-            Debug.LogWarning("[PackageManager] Participant info not received yet - played tasks kept in memory only for now");
+            Debug.LogWarning("[PackageManager] Participant info not received yet - played blocks kept in memory only for now");
             return;
         }
 
@@ -120,8 +117,8 @@ public class TaskPackageManager : MonoBehaviour
 
         //V: merge what's saved with anything played before the participant info arrived, then save the union
         PlayedHistory saved = ReadHistory(key);
-        foreach (PlayedTask p in _history.played)
-            if (!saved.played.Any(s => s.configName == p.configName)) saved.played.Add(p);
+        foreach (PlayedBlock p in _history.played)
+            if (!saved.played.Any(s => s.configName == p.configName && s.firstTrial == p.firstTrial)) saved.played.Add(p);
 
         _history = saved;
         _historyKey = key;
@@ -143,43 +140,53 @@ public class TaskPackageManager : MonoBehaviour
         PlayerPrefs.Save(); //V: on WebGL this flushes to IndexedDB straight away
     }
 
-    //V: randomly pick among all tasks not yet played by this participant (in any part)
-    public string PickNextConfigName()
+    //V: randomly picks the next block for the current part; null if the part is done
+    public PlayedBlock NextBlock()
     {
-        List<string> remaining = UnplayedConfigNames();
-        if (remaining.Count == 0) return null;
+        if (!HasMoreTasks()) return null;
 
-        string pick = remaining[Random.Range(0, remaining.Count)];
-        Debug.Log($"[PackageManager] Picked {pick} from: {string.Join(", ", remaining)}");
-        return pick;
+        List<PlayedBlock> played = _history.played;
+        List<string> playedHere = played.Where(p => p.part == CurrentPart).Select(p => p.configName).ToList();
+        List<string> available = Data.tasks.Select(t => t.configName).Where(n => !playedHere.Contains(n)).ToList(); //V: a task at most once per part
+
+        List<string> notStarted = available.Where(n => !played.Any(p => p.configName == n)).ToList();         //V: trials 1-2 still to play
+        List<string> waiting = available.Where(n => played.Count(p => p.configName == n) == 1).ToList();        //V: trials 1-2 played in an earlier part, 3-4 still to play
+
+        //V: no task can start in Part 3 (its trials 3-4 would have nowhere to go), so every task must start by the end of Part 2.
+        //V: starting a new task with probability (tasks not started / slots left) guarantees that, while keeping their
+        //V: position within the part random (in Part 1 nothing is waiting, so every pick starts a new task)
+        int slotsLeft = BlocksPerPart - playedHere.Count;
+        bool startNew = CurrentPart < 3 && notStarted.Count > 0 &&
+                        (waiting.Count == 0 || Random.Range(0, slotsLeft) < notStarted.Count);
+
+        List<string> pool = startNew ? notStarted : waiting;
+        if (pool.Count == 0)
+        {
+            Debug.LogError($"[PackageManager] No block can be played in Part {CurrentPart} - check the task JSON (task count must be a multiple of 3)");
+            return null;
+        }
+
+        PlayedBlock block = new PlayedBlock
+        {
+            configName = pool[Random.Range(0, pool.Count)],
+            part = CurrentPart,
+            firstTrial = startNew ? 0 : TrialsPerBlock
+        };
+        Debug.Log($"[PackageManager] Part {CurrentPart}: picked {block.configName}, trials {block.firstTrial + 1}-{block.firstTrial + TrialsPerBlock}");
+        return block;
     }
 
-    //V: called when all trials of a task are done; saved straight away
-    public void MarkPlayed(string configName)
+    //V: called when all trials of a block are done; saved straight away
+    public void MarkBlockDone(PlayedBlock block)
     {
-        _history.played.Add(new PlayedTask { configName = configName, part = CurrentPart });
+        _history.played.Add(block);
         SaveHistory();
     }
 
-    public bool HasMoreTasks() => TasksLeftInPart(CurrentPart) > 0;
+    public bool HasMoreTasks() => _history.played.Count(p => p.part == CurrentPart) < BlocksPerPart;
 
-    //V: 1-based number of the task currently being played in this part (for the Pavlovia progress display)
+    //V: 1-based number of the block currently being played in this part (for the Pavlovia progress display)
     public int CurrentTaskNumber() => _history.played.Count(p => p.part == CurrentPart) + 1;
-
-    //V: tasks still to play in a part (counted from the history, so a reload mid-part doesn't reset it)
-    int TasksLeftInPart(int part)
-    {
-        int playedThisPart = _history.played.Count(p => p.part == part);
-        int left = Data.tasksPerPart - playedThisPart;
-        return Mathf.Max(0, Mathf.Min(left, UnplayedConfigNames().Count));
-    }
-
-    List<string> UnplayedConfigNames() =>
-        Data.tasks
-            .Select(t => t.configName)
-            .Distinct()
-            .Where(n => !_history.played.Any(p => p.configName == n))
-            .ToList();
 
     public List<TaskConfig> GetAllTasks() => Data.tasks.ToList();
 }

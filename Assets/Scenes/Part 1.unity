@@ -5864,9 +5864,9 @@ MonoBehaviour:
 
 
     You will need to repeat
-    each sequence 4 times before a message tells you gems have been hidden somewhere
+    each sequence 2 times before a message tells you gems have been hidden somewhere
     else. You''ll then be shown the new sequence, which you''ll also need to complete
-    4 times.
+    2 times.
 
 
     Try to get them in the shortest number of steps possible.

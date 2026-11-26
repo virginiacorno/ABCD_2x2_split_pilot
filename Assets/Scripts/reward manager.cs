@@ -18,6 +18,8 @@ public class rewardManager : MonoBehaviour
 
     private List<TaskConfig> _activeTasks;
     private int _trialsPerTask;
+    private int _trialsPerBlock;        //V: trials of a task played within one part (half of _trialsPerTask)
+    private PlayedBlock _currentBlock;  //V: task + first trial of the block being played (null in practice)
 
     private GameObject[] currentRewardObjects;
     private int currentConfigIdx = 0;
@@ -95,19 +97,21 @@ public class rewardManager : MonoBehaviour
         _currentPart = sceneName == "Part 3" ? 3 : sceneName == "Part 2" ? 2 : 1;
         _activeTasks = TaskPackageManager.Instance.GetAllTasks();
         _trialsPerTask = TaskPackageManager.Instance.Data.trialsPerTask;
+        _trialsPerBlock = TaskPackageManager.Instance.TrialsPerBlock;
         TaskPackageManager.Instance.BeginPart(_currentPart);
         Debug.Log($"[rewardManager] Loaded {_activeTasks.Count} tasks for Part {_currentPart}");
     }
 
-    //V: randomly pick an unplayed task and make it the current one; returns its index, or -1 if none are left
+    //V: randomly pick the next block and make its task the current one; returns the task index, or -1 if none are left
     public int PickNextConfig()
     {
-        string nextConfig = TaskPackageManager.Instance.PickNextConfigName();
-        if (nextConfig == null) return -1;
+        _currentBlock = TaskPackageManager.Instance.NextBlock();
+        if (_currentBlock == null) return -1;
 
-        currentConfigIdx = _activeTasks.FindIndex(t => t.configName == nextConfig);
+        repsCompleted = _currentBlock.firstTrial; //V: trial counter starts at 0 (trials 1-2) or 2 (trials 3-4), so the logged trial keeps incrementing across parts
+        currentConfigIdx = _activeTasks.FindIndex(t => t.configName == _currentBlock.configName);
         if (currentConfigIdx == -1)
-            Debug.LogError($"[rewardManager] Could not find config '{nextConfig}' in _activeTasks!");
+            Debug.LogError($"[rewardManager] Could not find config '{_currentBlock.configName}' in _activeTasks!");
         return currentConfigIdx;
     }
 
@@ -181,9 +185,9 @@ public class rewardManager : MonoBehaviour
         if (isPractice) return;
         DataLogger.Instance.SendProgress(
             TaskPackageManager.Instance.CurrentTaskNumber(),
-            TaskPackageManager.Instance.Data.tasksPerPart,
-            repsCompleted + 1,
-            _trialsPerTask,
+            TaskPackageManager.Instance.BlocksPerPart,
+            repsCompleted - _currentBlock.firstTrial + 1, //V: participants see Repeat 1/2 and 2/2 in every block
+            _trialsPerBlock,
             _currentPart
         );
     }
@@ -326,16 +330,15 @@ public class rewardManager : MonoBehaviour
             lastShownRewardIdx = -1;
         }
 
-        if (repsCompleted >= _trialsPerTask)
+        int blockEnd = _currentBlock != null ? _currentBlock.firstTrial + _trialsPerBlock : _trialsPerTask; //V: practice has no blocks
+        if (repsCompleted >= blockEnd)
         {
-            Debug.Log($"{_activeTasks[currentConfigIdx].configName} complete!");
-            TaskPackageManager.Instance.MarkPlayed(GetCurrentConfigName()); //V: saved before picking the next one
+            Debug.Log($"{_activeTasks[currentConfigIdx].configName} block complete!");
+            TaskPackageManager.Instance.MarkBlockDone(_currentBlock); //V: saved before picking the next one
 
             if (TaskPackageManager.Instance.HasMoreTasks())
             {
-                if (PickNextConfig() == -1) return;
-
-                repsCompleted = 0;
+                if (PickNextConfig() == -1) return; //V: also sets repsCompleted to the new block's first trial
 
                 CameraManager camManager = FindFirstObjectByType<CameraManager>();
                 FreeNavigationCamera freeNavCam = FindFirstObjectByType<FreeNavigationCamera>();
@@ -364,7 +367,7 @@ public class rewardManager : MonoBehaviour
         }
         else
         {
-            Debug.Log($"Moving on to repetition {repsCompleted + 1}/3");
+            Debug.Log($"Moving on to trial {repsCompleted + 1}/{_trialsPerTask}");
             Invoke("ResetTrial", 0.5f);
         }
     }
